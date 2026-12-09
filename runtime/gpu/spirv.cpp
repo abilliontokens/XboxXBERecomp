@@ -48,8 +48,13 @@ std::unordered_map<uint64_t, std::vector<uint32_t>> g_cache;
 std::filesystem::path g_dir;
 std::string g_compiler = "none";
 
+// Bumped whenever a compiler path starts producing different SPIR-V for the same HLSL, so blobs
+// written by an older build are recompiled instead of reused. 2: glslang applies the binding
+// shifts (its blobs from before put every texture and sampler on the constant buffers' bindings).
+constexpr uint64_t kCacheFormat = 2;
+
 uint64_t CacheKey(const std::string& hlsl, const char* entry, bool fragment) {
-    uint64_t key = Hash(entry, std::strlen(entry), fragment ? 0x7073ull : 0x7673ull);
+    uint64_t key = Hash(entry, std::strlen(entry), (fragment ? 0x7073ull : 0x7673ull) ^ (kCacheFormat << 32));
     return Hash(hlsl.data(), hlsl.size(), key);
 }
 
@@ -208,6 +213,7 @@ bool CompileGlslang(const std::string& hlsl, const char* entry, bool fragment, s
     shader.setShiftBinding(glslang::EResTexture, 2);
     shader.setShiftBinding(glslang::EResSampler, 6);
     shader.setShiftBinding(glslang::EResImage, 10);
+    shader.setShiftBinding(glslang::EResUav, 10);  // HLSL u# registers resolve as UAVs, not images
     shader.setAutoMapBindings(false);
     shader.setAutoMapLocations(true);
     if (!shader.parse(GetDefaultResources(), 120, false, EShMsgDefault)) {
@@ -218,6 +224,13 @@ bool CompileGlslang(const std::string& hlsl, const char* entry, bool fragment, s
     program.addShader(&shader);
     if (!program.link(EShMsgDefault)) {
         if (error) *error = std::string("glslang: ") + program.getInfoLog();
+        return false;
+    }
+    // The shifts above are applied by the I/O mapper, not by parse or link: without this call
+    // t0 and s0 keep binding 0, the constant buffer's, and every texture read samples a
+    // uniform buffer descriptor (a picture of smeared gradients instead of the game).
+    if (!program.mapIO()) {
+        if (error) *error = std::string("glslang: mapIO failed: ") + program.getInfoLog();
         return false;
     }
     glslang::SpvOptions options;
