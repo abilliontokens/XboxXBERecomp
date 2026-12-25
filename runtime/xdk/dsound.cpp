@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <vector>
@@ -143,6 +145,56 @@ uint32_t g_ds = 0;
 uint64_t g_stat_buffers = 0, g_stat_streams = 0, g_stat_process = 0, g_stat_process_bytes = 0, g_stat_completed = 0,
          g_stat_getstatus = 0, g_stat_plays = 0, g_stat_renders = 0, g_stat_setdata = 0;
 float g_stat_peak = 0.0f;
+
+
+// Opt-in for a diagnostic run; no playback state or machine settings change.
+bool AudioTraceEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("XBE_AUDIO_TRACE");
+        return value && value[0] && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+template<class A>
+void TraceAudioRequest(const char* group, const char* name, const Voice& v, const A& a, uint32_t count,
+                       uint32_t caller) {
+    if (!AudioTraceEnabled()) return;
+    // Position, listener, status queries and per-frame volume fades are too noisy.
+    // A periodic census below still records the resulting volume and pause state.
+    if (std::strcmp(name, "Play") && std::strcmp(name, "PlayEx") && std::strcmp(name, "Stop") &&
+        std::strcmp(name, "StopEx") && std::strcmp(name, "Pause") && std::strcmp(name, "SetBufferData") &&
+        std::strcmp(name, "SetPlayRegion") && std::strcmp(name, "SetLoopRegion") &&
+        std::strcmp(name, "SetCurrentPosition") && std::strcmp(name, "SetFormat") &&
+        std::strcmp(name, "SetFrequency") && std::strcmp(name, "Flush") &&
+        std::strcmp(name, "FlushEx") && std::strcmp(name, "Discontinuity") &&
+        std::strcmp(name, "Process") && std::strcmp(name, "SetOutputBuffer") &&
+        std::strcmp(name, "Release")) return;
+    uint32_t arg1 = count > 1 ? a[1] : 0, arg2 = count > 2 ? a[2] : 0, arg3 = count > 3 ? a[3] : 0;
+    LOGI("audio-trace: request %s.%s voice=%08X caller=%08X args=%08X/%08X/%08X before "
+         "play=%u pause=%u sync=%u loop=%u data=%08X bytes=%u pos=%.3f rate=%u freq=%u vol=%.5f pk=%zu",
+         group, name, v.obj, caller, arg1, arg2, arg3, unsigned(v.playing), unsigned(v.paused), unsigned(v.sync),
+         unsigned(v.looping), v.data, v.bytes, v.pos, v.rate, v.freq, v.volume, v.packets.size());
+}
+
+void TraceAudioCensus() {
+    if (!AudioTraceEnabled()) return;
+    LOGI("audio-trace: census voices=%zu pending_callbacks=%zu", g_voices.size(), g_done.size());
+    for (const auto& [obj, v] : g_voices) {
+        if (!v.stream && !v.playing && !v.paused && !v.sync) continue;
+        float left = 0, right = 0;
+        for (unsigned i = 0; i < v.nbins; ++i) {
+            if (v.bin[i] == 0) left = float(v.bin_mb[0]);
+            if (v.bin[i] == 1) right = float(v.bin_mb[1]);
+        }
+        LOGI("audio-trace: state voice=%08X stream=%u play=%u pause=%u sync=%u active=%u ending=%u "
+             "loop=%u pos=%.3f rate=%u freq=%u vol=%.5f head=%.5f bins=%u LRmb=%.0f/%.0f pk=%zu",
+             obj, unsigned(v.stream), unsigned(v.playing), unsigned(v.paused), unsigned(v.sync),
+             unsigned(v.active), unsigned(v.ending), unsigned(v.looping), v.pos, v.rate, v.freq,
+             v.volume, v.headroom, unsigned(v.nbins), left, right, v.packets.size());
+    }
+    logx::Flush();
+}
 
 
 float Db(int32_t hundredths) { return hundredths <= -10000 ? 0.0f : std::pow(10.0f, hundredths / 2000.0f); }
@@ -350,6 +402,7 @@ void Render(float* out, uint32_t frames) {
              (unsigned long long)g_stat_completed, (unsigned long long)g_stat_plays,
              (unsigned long long)g_stat_setdata, (unsigned long long)g_stat_getstatus, g_stat_peak);
         g_stat_peak = 0.0f;
+        TraceAudioCensus();
     }
 }
 
@@ -519,7 +572,11 @@ HLE_STDCALL(IDirectSound_GetSpeakerConfig, 2) {
     W32(a[1], 0);  // DSSPEAKER_STEREO
     return 0;
 }
-HLE_STDCALL(IDirectSound_SetEffectData, 6) { return 0; }
+HLE_STDCALL(IDirectSound_SetEffectData, 6) {
+    if (AudioTraceEnabled()) LOGI("audio-trace: effect-data effect=%u offset=%u size=%u flags=%X caller=%08X",
+                                  a[1], a[2], a[4], a[5], R32(ctx.esp));
+    return 0;
+}
 HLE_STDCALL(IDirectSound_EnableHeadphones, 2) { return 0; }
 HLE_STDCALL(IDirectSound_SetMixBinHeadroom, 3) { return 0; }
 HLE_STDCALL(IDirectSound_CommitDeferredSettings, 1) { return 0; }
@@ -555,6 +612,7 @@ HLE_STDCALL(DirectSoundDoWork, 0) {
 // starts together every voice played or unpaused with the synch playback flag
 HLE_STDCALL(IDirectSound_SynchPlayback, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (AudioTraceEnabled()) LOGI("audio-trace: SynchPlayback caller=%08X", R32(ctx.esp));
     for (auto& [obj, v] : g_voices) v.sync = false;
     return 0;
 }
@@ -627,6 +685,7 @@ HLE_STDCALL(IDirectSound_CreateSoundBuffer, 4) { return NewBuffer(a[1], a[2]); }
     HLE_STDCALL(IDirectSoundBuffer_##name, nargs) {         \
         std::lock_guard<std::recursive_mutex> lock(g_lock); \
         Voice* v = Find(a[0]);                              \
+        if (v) TraceAudioRequest("buffer", #name, *v, a, nargs, R32(ctx.esp)); \
         return v ? buf_##name(*v, a) : 0x80004005u;         \
     }                                                       \
     static uint32_t buf_##name([[maybe_unused]] Voice& v, [[maybe_unused]] const Args& a)
@@ -829,6 +888,7 @@ HLE_STDCALL(DirectSoundCreateStream, 2) {
         {                                                       \
             std::lock_guard<std::recursive_mutex> lock(g_lock); \
             Voice* v = Find(a[0]);                              \
+            if (v) TraceAudioRequest("stream", #name, *v, a, nargs, R32(ctx.esp)); \
             r = v ? str_##name(*v, a) : 0x80004005u;            \
             flushed.swap(t_flushed);                            \
         }                                                       \

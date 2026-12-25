@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
@@ -3762,6 +3763,38 @@ void D3D12Backend::Present(const Surface& front) {
     ReleaseOldTextures();
     ResetFrame();
     CountFps();
+    // Opt-in long-session telemetry: distinguish a growing allocation/cache
+    // footprint from an audio voice stuck in a playback state.
+    static const bool trace_session = [] {
+        const char* value = std::getenv("XBE_AUDIO_TRACE");
+        return value && value[0] && std::strcmp(value, "0") != 0;
+    }();
+    static auto trace_last = PerfClock::now();
+    if (trace_session && PerfMs(trace_last) >= 5000.0) {
+        trace_last = PerfClock::now();
+        PROCESS_MEMORY_COUNTERS_EX pm{};
+        pm.cb = sizeof(pm);
+        bool process_ok = K32GetProcessMemoryInfo(GetCurrentProcess(),
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm)) != FALSE;
+        DWORD handles = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &handles);
+        ComPtr<IDXGIAdapter3> adapter;
+        DXGI_QUERY_VIDEO_MEMORY_INFO vm{};
+        bool gpu_ok = SUCCEEDED(factory_->EnumAdapterByLuid(dev_->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
+            SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vm));
+        const auto guest = mem::Query();
+        size_t late_surfaces;
+        { std::lock_guard lock(late_lock_); late_surfaces = late_.size(); }
+        LOGI("session-trace: memory process_ok=%u privateMB=%.2f workingMB=%.2f handles=%lu "
+             "gpu_ok=%u gpuLocalMB=%.2f gpuBudgetMB=%.2f textures=%zu targets=%zu psos=%zu samplers=%zu "
+             "lateSurfaces=%zu shaderBlobs=%zu freeRTV=%zu freeDSV=%zu guestFreePages=%u guestContiguousMB=%.2f guestSystemMB=%.2f fps=%.1f",
+             unsigned(process_ok), double(pm.PrivateUsage)/1048576.0, double(pm.WorkingSetSize)/1048576.0,
+             handles, unsigned(gpu_ok), double(vm.CurrentUsage)/1048576.0, double(vm.Budget)/1048576.0,
+             textures_.size(), targets_.size(), psos_.size(), samplers_.size(), late_surfaces, blobs_.size(), free_rtv_.size(), free_dsv_.size(),
+             guest.available_pages, double(guest.contiguous_used)*mem::kPage/1048576.0,
+             double(guest.system_used)*mem::kPage/1048576.0, fps_);
+        logx::Flush();
+    }
     if (diag::Perf()) LogPerf();
     ApplySettings();
 }
