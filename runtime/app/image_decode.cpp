@@ -1,13 +1,12 @@
-// A real PNG decoder for the Linux boot splash, on top of zlib's inflate.
+// PNG decoder shared by the Linux boot splash and texture packs, using zlib.
 // SDL3 alone loads BMP but not PNG and SDL3_image is not available, so the
 // PNG beside the exe is decoded here. Windows uses WIC (app/splash.cpp) and
 // this translation unit is empty there.
 //
 // Supported: bit depth 8; colour types 0 (greyscale), 2 (RGB), 3 (palette,
 // with tRNS), 4 (greyscale + alpha) and 6 (RGBA); all five scanline filters
-// (None, Sub, Up, Average, Paeth). Interlaced (Adam7) files and any other
-// bit depth are rejected explicitly, logged, and the caller runs with no
-// splash rather than a mis-decoded picture.
+// (None, Sub, Up, Average, Paeth), including Adam7 interlace. Other bit depths
+// are rejected explicitly; callers fall back to the original image or no splash.
 #if !defined(_WIN32)
 
 #include "app/image_decode.h"
@@ -45,10 +44,11 @@ uint8_t Paeth(uint8_t a, uint8_t b, uint8_t c) {
 
 }  // namespace
 
-bool DecodePng(const std::filesystem::path& path, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
+bool DecodePng(const std::filesystem::path& path, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height, uint32_t max_side) {
     rgba.clear();
     width = height = 0;
-    const std::string where = path.string();
+    const auto encodedPath = path.u8string();
+    const std::string where(encodedPath.begin(), encodedPath.end());
 
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) {
@@ -119,7 +119,7 @@ bool DecodePng(const std::filesystem::path& path, std::vector<uint8_t>& rgba, ui
             colour_type = data[9];
             interlace = data[12];
             // Dimensions are validated before anything sized by them exists.
-            if (!w || !h || w > kMaxSide || h > kMaxSide || uint64_t(w) * h > kMaxPixels) {
+            if (!w || !h || w > kMaxSide || h > kMaxSide || w > max_side || h > max_side || uint64_t(w) * h > kMaxPixels) {
                 LOGW("splash: %s: implausible dimensions %ux%u", where.c_str(), w, h);
                 return false;
             }
@@ -127,8 +127,8 @@ bool DecodePng(const std::filesystem::path& path, std::vector<uint8_t>& rgba, ui
                 LOGW("splash: %s: unknown compression/filter method %u/%u", where.c_str(), data[10], data[11]);
                 return false;
             }
-            if (interlace != 0) {
-                LOGW("splash: %s: interlaced PNG is not supported", where.c_str());
+            if (interlace > 1) {
+                LOGW("splash: %s: invalid PNG interlace method", where.c_str());
                 return false;
             }
             if (bit_depth != 8) {
@@ -169,8 +169,21 @@ bool DecodePng(const std::filesystem::path& path, std::vector<uint8_t>& rgba, ui
     }
 
     const uint32_t channels = colour_type == 0 || colour_type == 3 ? 1 : colour_type == 4 ? 2 : colour_type == 2 ? 3 : 4;
-    const uint64_t row_bytes = uint64_t(w) * channels;  // 8-bit: one byte per sample
-    const uint64_t raw_size = uint64_t(h) * (row_bytes + 1);
+    // Each Adam7 pass has its own filter history; empty passes contain no rows.
+    struct Pass { uint32_t x,y,dx,dy; };
+    static constexpr Pass adam7[] = {{0,0,8,8},{4,0,8,8},{0,4,4,8},{2,0,4,4},
+                                     {0,2,2,4},{1,0,2,2},{0,1,1,2}};
+    static constexpr Pass plain[] = {{0,0,1,1}};
+    const Pass* passes = interlace ? adam7 : plain;
+    const unsigned passCount = interlace ? 7 : 1;
+    auto extent = [](uint32_t size,uint32_t start,uint32_t step) {
+        return size > start ? (size-start+step-1)/step : 0u;
+    };
+    uint64_t raw_size = 0;
+    for (unsigned i=0;i<passCount;++i) {
+        auto pass=passes[i];uint32_t pw=extent(w,pass.x,pass.dx),ph=extent(h,pass.y,pass.dy);
+        if (pw && ph) raw_size += uint64_t(ph)*(uint64_t(pw)*channels+1);
+    }
     size_t raw_bytes = size_t(raw_size);
     std::vector<uint8_t> raw(raw_bytes);
 
@@ -192,42 +205,32 @@ bool DecodePng(const std::filesystem::path& path, std::vector<uint8_t>& rgba, ui
         return false;
     }
 
-    // Undo the per-scanline filters in place. bpp is the filter's pixel unit:
-    // whole samples for truecolour/alpha, single bytes for grey and indices.
-    const uint32_t bpp = channels;
-    const size_t stride = size_t(row_bytes) + 1;
-    for (uint32_t y = 0; y < h; y++) {
-        uint8_t* row = raw.data() + size_t(y) * stride;
-        uint8_t filter = row[0];
-        uint8_t* px = row + 1;
-        const uint8_t* prev = y ? raw.data() + size_t(y - 1) * stride + 1 : nullptr;
-        switch (filter) {
-            case 0: break;
-            case 1:
-                for (uint64_t x = bpp; x < row_bytes; x++) px[x] = uint8_t(px[x] + px[x - bpp]);
-                break;
-            case 2:
-                if (prev) for (uint64_t x = 0; x < row_bytes; x++) px[x] = uint8_t(px[x] + prev[x]);
-                break;
-            case 3:
-                for (uint64_t x = 0; x < row_bytes; x++) {
-                    int left = x >= bpp ? px[x - bpp] : 0;
-                    int up = prev ? prev[x] : 0;
-                    px[x] = uint8_t(px[x] + (left + up) / 2);
+    std::vector<uint8_t> samples(size_t(w)*h*channels);
+    size_t offset=0;
+    for (unsigned i=0;i<passCount;++i) {
+        auto pass=passes[i];uint32_t pw=extent(w,pass.x,pass.dx),ph=extent(h,pass.y,pass.dy);
+        if (!pw || !ph) continue;
+        size_t rowBytes=size_t(pw)*channels,stride=rowBytes+1;
+        for (uint32_t y=0;y<ph;++y) {
+            uint8_t* px=raw.data()+offset+size_t(y)*stride+1;
+            const uint8_t* prev=y?px-stride:nullptr;
+            uint8_t filter=px[-1];
+            if (filter>4) { LOGW("png: %s: unknown filter %u",where.c_str(),filter);return false; }
+            for (size_t x=0;x<rowBytes;++x) {
+                uint8_t left=x>=channels?px[x-channels]:0,up=prev?prev[x]:0;
+                uint8_t corner=prev && x>=channels?prev[x-channels]:0;
+                switch (filter) {
+                    case 1:px[x]=uint8_t(px[x]+left);break;
+                    case 2:px[x]=uint8_t(px[x]+up);break;
+                    case 3:px[x]=uint8_t(px[x]+(unsigned(left)+up)/2);break;
+                    case 4:px[x]=uint8_t(px[x]+Paeth(left,up,corner));break;
                 }
-                break;
-            case 4:
-                for (uint64_t x = 0; x < row_bytes; x++) {
-                    uint8_t left = x >= bpp ? px[x - bpp] : 0;
-                    uint8_t up = prev ? prev[x] : 0;
-                    uint8_t up_left = prev && x >= bpp ? prev[x - bpp] : 0;
-                    px[x] = uint8_t(px[x] + Paeth(left, up, up_left));
-                }
-                break;
-            default:
-                LOGW("splash: %s: unknown filter %u on row %u", where.c_str(), filter, y);
-                return false;
+            }
+            for (uint32_t x=0;x<pw;++x)
+                std::memcpy(samples.data()+(size_t(pass.y+y*pass.dy)*w+pass.x+x*pass.dx)*channels,
+                            px+size_t(x)*channels,channels);
         }
+        offset+=size_t(ph)*stride;
     }
 
     // tRNS transparency for the colour types that carry no alpha channel.
@@ -246,7 +249,7 @@ bool DecodePng(const std::filesystem::path& path, std::vector<uint8_t>& rgba, ui
     rgba.resize(size_t(w) * h * 4);
     const size_t entries = palette.size() / 3;
     for (uint32_t y = 0; y < h; y++) {
-        const uint8_t* px = raw.data() + size_t(y) * stride + 1;
+        const uint8_t* px = samples.data() + size_t(y) * w * channels;
         uint8_t* out = rgba.data() + size_t(y) * w * 4;
         for (uint32_t x = 0; x < w; x++, out += 4) {
             switch (colour_type) {

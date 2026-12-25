@@ -12,7 +12,7 @@
 
 #include "app/app.h"
 #if !defined(_WIN32)
-#include "app/platform.h"  // app::HostAspect (Linux Hor+ widening)
+#include "app/platform.h"  // host platform seam
 #endif
 #include "core/diag.h"
 #include "gpu/backend.h"
@@ -222,58 +222,17 @@ float ZScale(const gpu::Surface& zs) {
     return f == 0x2C || f == 0x30 ? 65535.0f : 16777215.0f;
 }
 
-// The widened frame's guest width at app::HostAspect(), 0 when host widening is
-// off. Linux only: the frame target is built this wide (gpu/vulkan.cpp
-// WidenedGuestWidth, the same formula), and everything below centres on it.
-// Windows keeps its AspectWiden-based width in its own backend and its own
-// numbers below, unchanged.
-uint32_t WidenedFrameWidth() {
-#if defined(_WIN32)
-    return 0;
-#else
-    float aspect = app::HostAspect();
-    if (aspect <= 0.0f) return 0;
-    return std::max(g_frame_w, uint32_t(std::lround(float(g_frame_h) * aspect)));
-#endif
-}
-
-// The main frame is drawn wider than the console's so an ultrawide display shows more world. Only the main
-// frame grows, so a pass drawn into an off-screen surface of another size keeps its own centre and its own
-// numbers. The centre moves to the widened frame's centre (this shift, in render target pixels: a supersampled
-// back buffer has SuperSampleScale of them to each pixel of the frame), the 3-D fold's horizontal scale grows
-// with the frame (FrameFoldScale), and the 2-D screen matrix keeps its authored scale so menus and HUD keep
-// their size and only move to the new centre. Hor+, no stretch, vertical field of view untouched. Zero on
-// 16:9, with ultrawide off, or when the backend draws the console's width (gpu::Backend::WidensFrame), and
-// then nothing below it runs.
+// Both renderers widen the console frame by the same factor. The authored
+// 2-D scale and 3-D fold remain unchanged; only the frame centre is translated.
 float FrameCentreShift() {
-#if defined(_WIN32)
     if (!g_frame_widened) return 0;
     float dx = float(std::lround(g_frame_w * app::AspectWiden()) - long(g_frame_w)) * 0.5f;
-#else
-    uint32_t wide_w = WidenedFrameWidth();
-    if (!wide_w) return 0;
-    float dx = (float(wide_w) - float(g_frame_w)) * 0.5f;
-#endif
     if (dx == 0) return 0;
     uint32_t w = 0, h = 0;
     gpu::SurfaceSize(g_state.rt.header ? g_state.rt : g_state.zs, w, h);
     return w == g_frame_w && h == g_frame_h ? dx * g_state.super_x : 0;
 }
-
-// How much wider the widened frame is than the console's, for the 3-D fold's
-// horizontal scale: the fold maps post-projection NDC to frame pixels, so its
-// scale grows with the frame or the widened world would squeeze back into the
-// console's columns. 1 when widening is off or the current target is not the
-// frame (an off-screen pass keeps its own fold, scale 1 offset 0 included).
-float FrameFoldScale() {
-#if defined(_WIN32)
-    return 1.0f;
-#else
-    uint32_t wide_w = WidenedFrameWidth();
-    if (!wide_w || FrameCentreShift() == 0) return 1.0f;
-    return float(wide_w) / float(g_frame_w);
-#endif
-}
+float FrameFoldScale() { return 1.0f; }
 
 // D3DMULTISAMPLE_TYPE: x samples in bits 4 to 7, y in bits 0 to 3, 0x1000 a multisampling type, 0x2000 a supersampling
 // one. The library's mode setup (5558: 0x24FB40) makes the back buffer x by y times the frame and keeps that as its

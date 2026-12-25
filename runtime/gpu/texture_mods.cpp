@@ -5,6 +5,11 @@
 #include <wincodec.h>
 #include <bcrypt.h>
 #include <wrl/client.h>
+#else
+#include "app/image_decode.h"
+#include "app/app.h"
+#include "core/sha256.h"
+#endif
 #include "gpu/texture_mods.h"
 #include "core/log.h"
 #include <algorithm>
@@ -18,7 +23,9 @@
 #include <unordered_set>
 
 namespace gpu::mods {
+#if defined(_WIN32)
 using Microsoft::WRL::ComPtr;
+#endif
 namespace {
 std::unordered_map<std::string, std::vector<std::string>> names;
 std::unordered_map<std::string, std::filesystem::path> files;
@@ -51,10 +58,14 @@ void ReadMap(const std::filesystem::path& path) {
 void Init() {
     if (initialized) return;
     initialized = true;
+    #if defined(_WIN32)
     wchar_t exe[32768];
     DWORD n = GetModuleFileNameW(nullptr, exe, DWORD(std::size(exe)));
     if (!n || n >= std::size(exe)) return;
     const auto base = std::filesystem::path(exe).parent_path();
+    #else
+    const auto base = app::ExeDir();
+    #endif
     std::vector<std::filesystem::path> maps;
     size_t packs = 0, duplicates = 0;
     // Preferred layout: textures/<any pack name>/*.png. Legacy mods packs also work.
@@ -87,7 +98,7 @@ void Init() {
                     if (!imagesIt->is_regular_file(fileEc)) continue;
                     auto extension = imagesIt->path().extension().native();
                     for (auto& c : extension) if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
-                    if (extension == L".png") images.push_back(imagesIt->path());
+                    if (Lower(imagesIt->path().extension().string()) == ".png") images.push_back(imagesIt->path());
                 }
                 std::sort(images.begin(), images.end());
                 for (const auto& path : images) {
@@ -114,6 +125,7 @@ void Init() {
 std::string Fingerprint(const TextureDesc& d, const FormatInfo& fi, const std::vector<uint8_t>& base) {
     // Version 1 canonical input: LE uint32 Host, width, height; decoded base bytes.
     std::array<uint32_t,3> header{uint32_t(fi.host), d.width, d.height};
+    #if defined(_WIN32)
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
     std::array<unsigned char,32> digest{};
@@ -125,12 +137,19 @@ std::string Fingerprint(const TextureDesc& d, const FormatInfo& fi, const std::v
     if (hash) BCryptDestroyHash(hash);
     if (alg) BCryptCloseAlgorithmProvider(alg, 0);
     if (status < 0) return {};
+    #else
+    core::Sha256 hash;
+    hash.Update(reinterpret_cast<const uint8_t*>(header.data()), sizeof(header));
+    hash.Update(base.data(), base.size());
+    const auto digest = hash.Finish();
+    #endif
     std::ostringstream out;
     for (auto b : digest) out << std::hex << std::setw(2) << std::setfill('0') << unsigned(b);
     return out.str();
 }
 
 std::shared_ptr<Image> ReadPng(const std::filesystem::path& path, const TextureDesc& d) {
+    #if defined(_WIN32)
     // Balance only successful COM initialization; a pre-existing apartment is fine.
     HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     struct ComScope { HRESULT hr; ~ComScope() { if (SUCCEEDED(hr)) CoUninitialize(); } } scope{init};
@@ -156,6 +175,17 @@ std::shared_ptr<Image> ReadPng(const std::filesystem::path& path, const TextureD
     result->levels.emplace_back(size_t(w)*h*4);
     if (SUCCEEDED(hr)) hr = converter->CopyPixels(nullptr, w*4, UINT(result->levels[0].size()), result->levels[0].data());
     if (FAILED(hr)) return {};
+    #else
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    if (!app::DecodePng(path, rgba, w, h, 4096) || !w || !h || w > 4096 || h > 4096 ||
+        uint64_t(w)*d.height != uint64_t(h)*d.width) return {};
+    auto result = std::make_shared<Image>();
+    result->width = w; result->height = h;
+    // The Vulkan uploader and Windows WIC path share straight BGRA8 rows.
+    for (size_t i=0; i<rgba.size(); i+=4) std::swap(rgba[i], rgba[i+2]);
+    result->levels.push_back(std::move(rgba));
+    #endif
     // Extracted/editor PNGs are flipped relative to the guest's texture rows.
     auto& base = result->levels[0];
     for (uint32_t y=0; y<h/2; ++y)
@@ -203,4 +233,3 @@ std::shared_ptr<Image> Find(const TextureDesc& d, const FormatInfo& fi, const st
     return image;
 }
 }
-#endif
