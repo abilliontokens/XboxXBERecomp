@@ -37,6 +37,7 @@
 #include "gpu/texture.h"
 #include "gpu/texture_mods.h"
 #include "gpu/surface_readback.h"
+#include "gpu/target_texture_identity.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
 
@@ -2022,6 +2023,12 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     bool box = true;
     if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
     auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
+    if (tit != targets_.end() && !tit->second.depth &&
+        !ColorTargetTextureCompatible(d, tit->second.guest)) {
+        LOG_FIRST(32, "d3d12: recycled texture %08X format %X %ux%u bypassed old color target format %X %ux%u",
+                  d.data, d.format, d.width, d.height, tit->second.guest.format, tit->second.gw, tit->second.gh);
+        return BindGuestTexture(s, stage, d, fi, stages);
+    }
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
         // a texture loaded where a target lived shares its address: named, since it reads the target
         static std::unordered_set<uint32_t> named;
@@ -3939,6 +3946,10 @@ void D3D12Backend::RecordLate(uint32_t data) {
     auto it = targets_.find(TargetMapKey(data, false));
     if (it == targets_.end() || TargetStale(data)) return;
     Target& t = it->second;
+    // The threaded frontend calls RecordLate directly after a lock, bypassing
+    // SyncLate. Packed surfaces were already converted by Sync and must not
+    // allocate a BGRA ring which DeliverLate cannot write into their smaller buffer.
+    if (Linear16Readback(t.guest)) return;
     PerfScope perf_sync{g_perf.sync};
     g_perf.lates++;
     // what DeliverLate or Sync left in guest memory is no CPU write to upload back
