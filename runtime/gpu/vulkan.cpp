@@ -265,7 +265,7 @@ struct DrawShaders {
 };
 struct GuestExtent { uint32_t w, h; float dx = 0; };
 struct PsoKey {
-    uint64_t vs, ps; uint32_t regs, topo, strip, has_rt, has_ds; uint32_t elements[16];
+    uint64_t vs, ps; uint32_t regs, topo, strip, has_rt, has_ds; uint32_t elements[16]; uint32_t strides[16];
     uint32_t blend, src, dst, op, wmask, zen, zwrite, zfunc, sten, sfunc, smask, swmask, sfail, szfail, spass, cull, ccw, fill;
     int32_t zbias; float zslope; uint32_t rtfmt; uint32_t sref;
 };
@@ -315,7 +315,7 @@ private:
         bool uploadCoherent = true;
         std::vector<VkDeviceMemory> uploadFlushMems;
         uint64_t used = 0; VkDescriptorPool pool = VK_NULL_HANDLE; uint32_t sets = 0; uint64_t gen = 0;
-        VkSemaphore imageAvailable = VK_NULL_HANDLE, renderFinished = VK_NULL_HANDLE;
+        VkSemaphore imageAvailable = VK_NULL_HANDLE;
         std::vector<std::function<void()>> garbage;
     };
     struct Alloc { VkBuffer buffer = VK_NULL_HANDLE; uint64_t off = 0; uint8_t* cpu = nullptr; };
@@ -430,6 +430,7 @@ private:
     VkFormat swapFormat_ = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D swapExtent_{};
     std::vector<VkImage> swapImages_;
+    std::vector<VkSemaphore> presentReady_; // one per acquired swapchain image
     std::vector<VkImageView> swapViews_;
     std::vector<VkFramebuffer> swapFbs_;
     VkRenderPass swapPass_ = VK_NULL_HANDLE;
@@ -823,7 +824,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
             vkCreateFence(device_, &fi, nullptr, &f.fence);
             vkCreateSemaphore(device_, &si, nullptr, &f.imageAvailable);
-            vkCreateSemaphore(device_, &si, nullptr, &f.renderFinished);
+
             // kSetsPerSegment sets of the one layout (2 uniform + 4 combined + 4
             // sampler descriptors each), so the set count is the only limit
             VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * kSetsPerSegment}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * kSetsPerSegment}, {VK_DESCRIPTOR_TYPE_SAMPLER, 4 * kSetsPerSegment}};
@@ -1002,6 +1003,12 @@ bool VulkanBackend::CreateSwapchain() {
         ri.dependencyCount = 2; ri.pDependencies = deps;
         vkCreateRenderPass(device_, &ri, nullptr, &swapPass_);
     }
+    presentReady_.assign(n, VK_NULL_HANDLE);
+    for (auto& sem : presentReady_) {
+        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkResult result = vkCreateSemaphore(device_, &si, nullptr, &sem);
+        if (result != VK_SUCCESS) { LOGE("vulkan: present semaphore creation failed %d", int(result)); return false; }
+    }
     swapViews_.assign(n, VK_NULL_HANDLE); swapFbs_.assign(n, VK_NULL_HANDLE);
     for (uint32_t i = 0; i < n; i++) {
         swapViews_[i] = MakeView(swapImages_[i], swapFormat_, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
@@ -1018,6 +1025,8 @@ void VulkanBackend::DestroySwapchain() {
     if (!device_) return;
     for (auto fb : swapFbs_) if (fb) vkDestroyFramebuffer(device_, fb, nullptr);
     for (auto v : swapViews_) if (v) vkDestroyImageView(device_, v, nullptr);
+    for (auto sem : presentReady_) if (sem) vkDestroySemaphore(device_, sem, nullptr);
+    presentReady_.clear();
     swapFbs_.clear(); swapViews_.clear(); swapImages_.clear();
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
@@ -1194,10 +1203,11 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
         attrs[na].location = na; attrs[na].binding = (e >> 8) & 0xFF; attrs[na].format = VkFormatForDxgi(uint8_t(e & 0xFF)); attrs[na].offset = e >> 16; na++;
         used[attrs[na - 1].binding] = true;
     }
-    // strides live in the draw's buffers, not the D3D12 pipeline key: read them from asm_ while
-    // this draw is assembled (EnsurePipeline is called mid-Draw). Two draws sharing a key but
-    // not strides would share the first pipeline - the noted approximation of this backend.
-    for (uint32_t b = 0; b < asm_.buffer_count && nb < 16; b++) if (used[b]) { binds[nb].binding = b; binds[nb].stride = asm_.buffers[b].stride; binds[nb].inputRate = VK_VERTEX_INPUT_RATE_VERTEX; nb++; }
+    // Static vertex input stride is part of the pipeline's cache identity.
+    for (uint32_t b = 0; b < 16; b++) if (used[b]) {
+        binds[nb].binding = b; binds[nb].stride = k.strides[b];
+        binds[nb].inputRate = VK_VERTEX_INPUT_RATE_VERTEX; nb++;
+    }
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vi.vertexBindingDescriptionCount = nb; vi.pVertexBindingDescriptions = binds; vi.vertexAttributeDescriptionCount = na; vi.pVertexAttributeDescriptions = attrs;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -1270,7 +1280,8 @@ VkPipeline VulkanBackend::EnsureBlitPipeline(VkFormat rtv, bool over, bool depth
         ci.renderPass = depthWrite ? RenderPassFor(VK_FORMAT_UNDEFINED, depthFormat_, false, true)
                                    : swap ? swapPass_ : RenderPassFor(rtv, VK_FORMAT_UNDEFINED, true, false);
         ci.subpass = 0;
-        vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &ci, nullptr, &pipe);
+        VkResult result = vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &ci, nullptr, &pipe);
+        if (result != VK_SUCCESS) LOGE("vulkan: final/copy blit pipeline failed %d (format %u, depth %d, swap %d)", int(result), uint32_t(rtv), int(depthWrite), int(swap));
     }
     if (pipe) g_vkPerf.psos++;
     blitPipelines_[key] = pipe; return pipe;
@@ -1602,6 +1613,7 @@ uint64_t VertexKeyOf(const State& s, const Assembled& a, const DrawShaders& sh) 
 void BuildPsoKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, Target* rt, Target* ds, PsoKey& k) {
     std::memset(&k, 0, sizeof(k)); k.vs = vh; k.ps = ph; k.regs = a.regs;
     for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) { const VertexElement& e = a.elements[size_t(r)]; k.elements[r] = e.format | uint32_t(e.buffer) << 8 | uint32_t(e.offset) << 16; }
+    for (uint32_t b=0; b<a.buffer_count && b<16; ++b) k.strides[b] = a.buffers[b].stride;
     k.topo = uint32_t(a.topology); k.strip = a.strip; k.has_rt = rt != nullptr; k.has_ds = ds != nullptr; k.rtfmt = rt ? uint32_t(kBgra) : 0;
     k.sref = SimpleState(s, kMStencilRef) & 0xFF;
     k.blend = SimpleState(s, kMBlendEnable) != 0;
@@ -1928,7 +1940,9 @@ void VulkanBackend::PrepareBlitSource(ImageRes& src, bool gamma) {
     // is made here, where submitting a full segment is still possible.
     EnsureSetRoom();
     Transition(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (gamma) Transition(lut_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    // The shader statically references this bound image even with gamma disabled.
+    // Its descriptor layout must be valid on the first blit, before ramp upload.
+    Transition(lut_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 void VulkanBackend::BlitToImage(VkFormat rtvFormat, uint32_t w, uint32_t h, ImageRes& src, const float uv[4], bool gamma, bool alpha, uint32_t taps, float mul, bool over, const std::array<float, 4>* viewportRect, bool swap) {
     // Caller has begun the destination render pass and called PrepareBlitSource.
@@ -2281,10 +2295,13 @@ void VulkanBackend::Present(const Surface& front) {
     else LOG_FIRST(8, "vulkan: present with no guest front target, clearing swap image %u only", imageIndex);
     RenderUi(Cmd());
     vkCmdEndRenderPass(Cmd());
-    Submit(false, waitSem, haveSwap ? Cur().renderFinished : VK_NULL_HANDLE);
+    // Reacquiring this image and waiting on waitSem retires its previous
+    // present wait. A frame submission fence alone does not provide that guarantee.
+    VkSemaphore presentReady = haveSwap ? presentReady_[imageIndex] : VK_NULL_HANDLE;
+    Submit(false, waitSem, presentReady);
     if (haveSwap) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-        pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &Cur().renderFinished; pi.swapchainCount = 1; pi.pSwapchains = &swapchain_; pi.pImageIndices = &imageIndex;
+        pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &presentReady; pi.swapchainCount = 1; pi.pSwapchains = &swapchain_; pi.pImageIndices = &imageIndex;
         VkResult r = vkQueuePresentKHR(queue_, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) swapStale_ = true;
         else if (r != VK_SUCCESS) LOGW("vulkan: vkQueuePresentKHR failed %d (image %u)", int(r), imageIndex);
@@ -2481,7 +2498,7 @@ void VulkanBackend::Destroy() {
     for (auto& f : frames_) {
         vkDestroyDescriptorPool(device_, f.pool, nullptr); vkUnmapMemory(device_, f.uploadMem);
         vkDestroyBuffer(device_, f.upload, nullptr); vkFreeMemory(device_, f.uploadMem, nullptr);
-        vkDestroySemaphore(device_, f.imageAvailable, nullptr); vkDestroySemaphore(device_, f.renderFinished, nullptr); vkDestroyFence(device_, f.fence, nullptr);
+        vkDestroySemaphore(device_, f.imageAvailable, nullptr); vkDestroyFence(device_, f.fence, nullptr);
     }
     vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr); vkDestroyDescriptorSetLayout(device_, setLayout_, nullptr);
     vkDestroyCommandPool(device_, pool_, nullptr); vkDestroyDevice(device_, nullptr); device_ = VK_NULL_HANDLE;
