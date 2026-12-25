@@ -36,6 +36,7 @@
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
 #include "gpu/texture_mods.h"
+#include "gpu/surface_readback.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
 
@@ -348,8 +349,8 @@ uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
 // A read-back writes GuestPitch(gw) rows of gh into guest memory. Targets are found by address alone, so a smaller
 // surface the title allocated where a freed target lived would take the old target's size: refused when the title's
 // own size for the surface is smaller. size 0 is unknown (a swizzled container) and is written as before.
-bool ReadBackFits(uint32_t data, uint32_t gw, uint32_t gh, uint32_t size) {
-    uint64_t bytes = uint64_t(GuestPitch(gw)) * gh;
+bool ReadBackFits(uint32_t data, uint32_t gw, uint32_t gh, uint32_t size, uint64_t required = 0) {
+    uint64_t bytes = required ? required : uint64_t(GuestPitch(gw)) * gh;
     if (!size || bytes <= size) return true;
     static std::mutex m;
     static std::unordered_set<uint32_t> refused;
@@ -421,6 +422,10 @@ uint64_t MemSig(uint32_t data, uint32_t total) {
 // MemSig samples a big surface and misses small writes (XFONT text): after a Sync every byte is compared
 bool Changed(const Target& t) {
     if (t.drawn || t.read.empty()) return false;
+    if (Linear16Readback(t.guest)) {
+        if (t.read.size() != t.bytes) return true;
+        return std::memcmp(kernel::HostPtr(t.data), t.read.data(), t.bytes) != 0;
+    }
     uint32_t row = t.gw * 4;
     uint32_t pitch = GuestPitch(t.gw);
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
@@ -1283,9 +1288,15 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     if (ext_ && !ext_->TargetKey(s, depth, alt)) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth, alt);
     target_used_[slot.data] = frame_;
-    if (slot.sized) return &slot.it->second;
+    TextureDesc guest;
+    const bool described = DescribeSurface(s, guest);
+    // Reusing the same allocation for another format must not retain its old layout.
+    if (slot.sized && (!described ||
+        (slot.it->second.guest.format == guest.format && slot.it->second.guest.pitch == guest.pitch &&
+         slot.it->second.guest.linear == guest.linear))) return &slot.it->second;
     if (slot.it != targets_.end()) ReleaseTarget(slot.it);
     Target t;
+    if (described) t.guest = guest;
     t.depth = depth;
     t.gw = slot.gw;
     t.gh = slot.gh;
@@ -1294,7 +1305,7 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     // an empty pool drops the new resource with t
     if (!CreateTargetView(t)) return nullptr;
     t.data = slot.data;
-    t.bytes = GuestPitch(slot.gw) * slot.gh;
+    t.bytes = Linear16Readback(t.guest) && !depth ? t.guest.pitch * slot.gh : GuestPitch(slot.gw) * slot.gh;
     if (depth) t.bytes = slot.gw * slot.gh * 4;
     t.epoch = DirtyEpoch(slot.data);
     t.sig = MemSig(slot.data, t.bytes);
@@ -1452,7 +1463,7 @@ void D3D12Backend::UploadTarget(Target& t, const Surface& s) {
     std::vector<uint8_t> px;
     uint32_t pitch;
     // after a Sync only the pixels the CPU changed go over the picture, which stays at render scale
-    bool over = !t.drawn && d.width == t.gw && d.height == t.gh && t.read.size() == size_t(t.gw) * t.gh * 4;
+    bool over = !Linear16Readback(t.guest) && !t.drawn && d.width == t.gw && d.height == t.gh && t.read.size() == size_t(t.gw) * t.gh * 4;
     if (over) {
         LOG_FIRST(4, "d3d12: CPU pixels drawn over target %08X", t.data);
         pitch = t.gw * 4;
@@ -3791,7 +3802,8 @@ void D3D12Backend::Sync(uint32_t data, uint32_t size) {
     }
     auto it = targets_.find(TargetMapKey(data, false));
     if (it == targets_.end() || !it->second.drawn || TargetStale(data)) return;
-    if (!ReadBackFits(data, it->second.gw, it->second.gh, size)) return;
+    if (!ReadBackFits(data, it->second.gw, it->second.gh, size,
+                      Linear16Readback(it->second.guest) ? it->second.bytes : 0)) return;
     PerfScope perf_sync{g_perf.sync};
     g_perf.syncs++;
     if (diag::Perf()) {
@@ -3804,11 +3816,20 @@ void D3D12Backend::Sync(uint32_t data, uint32_t size) {
     if (!src.res) return;
     std::vector<uint8_t> px;
     if (!ReadBack(src.res, t.gw, t.gh, px)) return;
-    // color targets are 32 bit linear in guest memory, the pitch rounds to 64 bytes
-    uint32_t pitch = GuestPitch(t.gw);
     uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
-    for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
-    t.read = std::move(px);
+    if (Linear16Readback(t.guest)) {
+        std::vector<uint8_t> encoded;
+        if (!EncodeLinear16Readback(t.guest, px.data(), px.size(), t.gw * 4, encoded) || encoded.size() != t.bytes) return;
+        std::memcpy(guest, encoded.data(), encoded.size());
+        t.read = std::move(encoded);
+        LOG_FIRST(16, "d3d12: packed read-back %08X %ux%u format %X, %u guest bytes", data, t.gw, t.gh,
+                  t.guest.format, t.bytes);
+    } else {
+        // Existing 32-bit path retains its guest row pitch and tight BGRA snapshot.
+        uint32_t pitch = GuestPitch(t.gw);
+        for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
+        t.read = std::move(px);
+    }
     t.drawn = false;
     t.sig = MemSig(t.data, t.bytes);
 }
@@ -3816,6 +3837,10 @@ void D3D12Backend::Sync(uint32_t data, uint32_t size) {
 // A NOOVERWRITE lock: the console reads whatever the GPU has finished, so a surface locked every frame gets the newest
 // finished copy (a frame or two old) and the CPU never waits on the GPU; one locked now and then still waits in Sync
 void D3D12Backend::SyncLate(uint32_t data, uint32_t size) {
+    // Small packed portraits require format conversion. Keep the existing
+    // asynchronous BGRA ring reserved for the original 32-bit surfaces.
+    auto it = targets_.find(TargetMapKey(data, false));
+    if (it != targets_.end() && Linear16Readback(it->second.guest)) { Sync(data, size); return; }
     if (!DeliverLate(data, size)) Sync(data, size);
     RecordLate(data);
 }
