@@ -6,6 +6,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
@@ -35,6 +36,9 @@
 #include "gpu/ext.h"
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
+#include "gpu/texture_mods.h"
+#include "gpu/surface_readback.h"
+#include "gpu/target_texture_identity.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
 
@@ -347,8 +351,8 @@ uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
 // A read-back writes GuestPitch(gw) rows of gh into guest memory. Targets are found by address alone, so a smaller
 // surface the title allocated where a freed target lived would take the old target's size: refused when the title's
 // own size for the surface is smaller. size 0 is unknown (a swizzled container) and is written as before.
-bool ReadBackFits(uint32_t data, uint32_t gw, uint32_t gh, uint32_t size) {
-    uint64_t bytes = uint64_t(GuestPitch(gw)) * gh;
+bool ReadBackFits(uint32_t data, uint32_t gw, uint32_t gh, uint32_t size, uint64_t required = 0) {
+    uint64_t bytes = required ? required : uint64_t(GuestPitch(gw)) * gh;
     if (!size || bytes <= size) return true;
     static std::mutex m;
     static std::unordered_set<uint32_t> refused;
@@ -420,6 +424,10 @@ uint64_t MemSig(uint32_t data, uint32_t total) {
 // MemSig samples a big surface and misses small writes (XFONT text): after a Sync every byte is compared
 bool Changed(const Target& t) {
     if (t.drawn || t.read.empty()) return false;
+    if (Linear16Readback(t.guest)) {
+        if (t.read.size() != t.bytes) return true;
+        return std::memcmp(kernel::HostPtr(t.data), t.read.data(), t.bytes) != 0;
+    }
     uint32_t row = t.gw * 4;
     uint32_t pitch = GuestPitch(t.gw);
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
@@ -449,6 +457,7 @@ struct Tex {
     uint64_t frame = 0;
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
     uint8_t flags = 0;  // Extension::Decoded's
+    bool modded = false;
 };
 
 struct PsoKey {
@@ -1281,9 +1290,15 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     if (ext_ && !ext_->TargetKey(s, depth, alt)) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth, alt);
     target_used_[slot.data] = frame_;
-    if (slot.sized) return &slot.it->second;
+    TextureDesc guest;
+    const bool described = DescribeSurface(s, guest);
+    // Reusing the same allocation for another format must not retain its old layout.
+    if (slot.sized && (!described ||
+        (slot.it->second.guest.format == guest.format && slot.it->second.guest.pitch == guest.pitch &&
+         slot.it->second.guest.linear == guest.linear))) return &slot.it->second;
     if (slot.it != targets_.end()) ReleaseTarget(slot.it);
     Target t;
+    if (described) t.guest = guest;
     t.depth = depth;
     t.gw = slot.gw;
     t.gh = slot.gh;
@@ -1292,7 +1307,7 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth) {
     // an empty pool drops the new resource with t
     if (!CreateTargetView(t)) return nullptr;
     t.data = slot.data;
-    t.bytes = GuestPitch(slot.gw) * slot.gh;
+    t.bytes = Linear16Readback(t.guest) && !depth ? t.guest.pitch * slot.gh : GuestPitch(slot.gw) * slot.gh;
     if (depth) t.bytes = slot.gw * slot.gh * 4;
     t.epoch = DirtyEpoch(slot.data);
     t.sig = MemSig(slot.data, t.bytes);
@@ -1450,7 +1465,7 @@ void D3D12Backend::UploadTarget(Target& t, const Surface& s) {
     std::vector<uint8_t> px;
     uint32_t pitch;
     // after a Sync only the pixels the CPU changed go over the picture, which stays at render scale
-    bool over = !t.drawn && d.width == t.gw && d.height == t.gh && t.read.size() == size_t(t.gw) * t.gh * 4;
+    bool over = !Linear16Readback(t.guest) && !t.drawn && d.width == t.gw && d.height == t.gh && t.read.size() == size_t(t.gw) * t.gh * 4;
     if (over) {
         LOG_FIRST(4, "d3d12: CPU pixels drawn over target %08X", t.data);
         pitch = t.gw * 4;
@@ -1818,7 +1833,7 @@ bool D3D12Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo
     if (FAILED(hr)) {
         LOG_FIRST(8, "d3d12: %ux%u texture %08X format %X not made, hr %08lX, the stages it is on read nothing", w, h,
                   d.data, d.format, (unsigned long)hr);
-        textures_.erase(key);
+        tx.res.Reset();
         return false;
     }
     return true;
@@ -1922,11 +1937,8 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     Tex& tx = textures_[key];
     uint32_t total = TotalSize(d);
     bool same = SameTexture(tx, d);
-    if (!same && !CreateTexture(tx, d, fi, key)) return nullptr;
     // cheap change check once per frame: lock epochs plus a sample of the bytes
     if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash) {
-        tx.frame = presents_ + 1;
-        tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         auto perf_t = PerfClock::now();
         uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
@@ -1935,9 +1947,47 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
             PerfScope perf_up{g_perf.texup};
             g_perf.texups++;
             g_perf.texup_bytes += total;
+            std::shared_ptr<mods::Image> replacement;
+            std::vector<uint8_t> originalBase;
+            uint32_t originalPitch = 0;
+            if (mods::Enabled() && !d.cube && d.depth == 1 && !fi.depth) {
+                DecodeLevel(d, 0, 0, p, palette.va ? palette.colours : nullptr, originalBase, originalPitch);
+                replacement = mods::Find(d, fi, originalBase);
+            }
+            if (replacement) {
+                TextureDesc host = d;
+                host.width = replacement->width;
+                host.height = replacement->height;
+                host.levels = uint32_t(replacement->levels.size());
+                host.format = 0x12; // straight BGRA8, host-only descriptor
+                host.pitch = host.width * 4;
+                host.linear = true;
+                if (CreateTexture(tx, host, Format(host.format), key)) {
+                    tx.d = d; // cache identity remains the guest descriptor
+                    tx.modded = true;
+                    // Keep extension/material classification based on the original.
+                    if (ext_) ext_->Decoded(d, fi, 0, 0, originalBase, originalPitch, tx.flags);
+                    for (uint32_t l=0; l<host.levels; ++l)
+                        UploadTextureLevel(tx, 0, l, replacement->levels[l], std::max(1u,host.width>>l)*4);
+                    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    Transition(tx.res.Get(), state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                } else {
+                    LOGW("texture-mods: GPU allocation failed; falling back to original");
+                    replacement.reset();
+                    same = false;
+                }
+            }
+            if (!replacement) {
+                if (!same || tx.modded) {
+                    if (!CreateTexture(tx, d, fi, key)) return nullptr;
+                    same = false;
+                }
+                UploadTexture(tx, d, fi, p, palette.va ? palette.colours : nullptr, same);
+            }
             tx.sig = sig;
-            UploadTexture(tx, d, fi, p, palette.va ? palette.colours : nullptr, same);
         }
+        tx.frame = presents_ + 1;
+        tx.palette = palette.hash;
     }
     FillTextureView(tx, d, stages.sv[stage]);
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
@@ -1974,6 +2024,12 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     bool box = true;
     if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
     auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
+    if (tit != targets_.end() && !tit->second.depth &&
+        !ColorTargetTextureCompatible(d, tit->second.guest)) {
+        LOG_FIRST(32, "d3d12: recycled texture %08X format %X %ux%u bypassed old color target format %X %ux%u",
+                  d.data, d.format, d.width, d.height, tit->second.guest.format, tit->second.gw, tit->second.gh);
+        return BindGuestTexture(s, stage, d, fi, stages);
+    }
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) {
         // a texture loaded where a target lived shares its address: named, since it reads the target
         static std::unordered_set<uint32_t> named;
@@ -3707,6 +3763,38 @@ void D3D12Backend::Present(const Surface& front) {
     ReleaseOldTextures();
     ResetFrame();
     CountFps();
+    // Opt-in long-session telemetry: distinguish a growing allocation/cache
+    // footprint from an audio voice stuck in a playback state.
+    static const bool trace_session = [] {
+        const char* value = std::getenv("XBE_AUDIO_TRACE");
+        return value && value[0] && std::strcmp(value, "0") != 0;
+    }();
+    static auto trace_last = PerfClock::now();
+    if (trace_session && PerfMs(trace_last) >= 5000.0) {
+        trace_last = PerfClock::now();
+        PROCESS_MEMORY_COUNTERS_EX pm{};
+        pm.cb = sizeof(pm);
+        bool process_ok = K32GetProcessMemoryInfo(GetCurrentProcess(),
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pm), sizeof(pm)) != FALSE;
+        DWORD handles = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &handles);
+        ComPtr<IDXGIAdapter3> adapter;
+        DXGI_QUERY_VIDEO_MEMORY_INFO vm{};
+        bool gpu_ok = SUCCEEDED(factory_->EnumAdapterByLuid(dev_->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
+            SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vm));
+        const auto guest = mem::Query();
+        size_t late_surfaces;
+        { std::lock_guard lock(late_lock_); late_surfaces = late_.size(); }
+        LOGI("session-trace: memory process_ok=%u privateMB=%.2f workingMB=%.2f handles=%lu "
+             "gpu_ok=%u gpuLocalMB=%.2f gpuBudgetMB=%.2f textures=%zu targets=%zu psos=%zu samplers=%zu "
+             "lateSurfaces=%zu shaderBlobs=%zu freeRTV=%zu freeDSV=%zu guestFreePages=%u guestContiguousMB=%.2f guestSystemMB=%.2f fps=%.1f",
+             unsigned(process_ok), double(pm.PrivateUsage)/1048576.0, double(pm.WorkingSetSize)/1048576.0,
+             handles, unsigned(gpu_ok), double(vm.CurrentUsage)/1048576.0, double(vm.Budget)/1048576.0,
+             textures_.size(), targets_.size(), psos_.size(), samplers_.size(), late_surfaces, blobs_.size(), free_rtv_.size(), free_dsv_.size(),
+             guest.available_pages, double(guest.contiguous_used)*mem::kPage/1048576.0,
+             double(guest.system_used)*mem::kPage/1048576.0, fps_);
+        logx::Flush();
+    }
     if (diag::Perf()) LogPerf();
     ApplySettings();
 }
@@ -3754,7 +3842,8 @@ void D3D12Backend::Sync(uint32_t data, uint32_t size) {
     }
     auto it = targets_.find(TargetMapKey(data, false));
     if (it == targets_.end() || !it->second.drawn || TargetStale(data)) return;
-    if (!ReadBackFits(data, it->second.gw, it->second.gh, size)) return;
+    if (!ReadBackFits(data, it->second.gw, it->second.gh, size,
+                      Linear16Readback(it->second.guest) ? it->second.bytes : 0)) return;
     PerfScope perf_sync{g_perf.sync};
     g_perf.syncs++;
     if (diag::Perf()) {
@@ -3767,11 +3856,20 @@ void D3D12Backend::Sync(uint32_t data, uint32_t size) {
     if (!src.res) return;
     std::vector<uint8_t> px;
     if (!ReadBack(src.res, t.gw, t.gh, px)) return;
-    // color targets are 32 bit linear in guest memory, the pitch rounds to 64 bytes
-    uint32_t pitch = GuestPitch(t.gw);
     uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
-    for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
-    t.read = std::move(px);
+    if (Linear16Readback(t.guest)) {
+        std::vector<uint8_t> encoded;
+        if (!EncodeLinear16Readback(t.guest, px.data(), px.size(), t.gw * 4, encoded) || encoded.size() != t.bytes) return;
+        std::memcpy(guest, encoded.data(), encoded.size());
+        t.read = std::move(encoded);
+        LOG_FIRST(16, "d3d12: packed read-back %08X %ux%u format %X, %u guest bytes", data, t.gw, t.gh,
+                  t.guest.format, t.bytes);
+    } else {
+        // Existing 32-bit path retains its guest row pitch and tight BGRA snapshot.
+        uint32_t pitch = GuestPitch(t.gw);
+        for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
+        t.read = std::move(px);
+    }
     t.drawn = false;
     t.sig = MemSig(t.data, t.bytes);
 }
@@ -3779,6 +3877,10 @@ void D3D12Backend::Sync(uint32_t data, uint32_t size) {
 // A NOOVERWRITE lock: the console reads whatever the GPU has finished, so a surface locked every frame gets the newest
 // finished copy (a frame or two old) and the CPU never waits on the GPU; one locked now and then still waits in Sync
 void D3D12Backend::SyncLate(uint32_t data, uint32_t size) {
+    // Small packed portraits require format conversion. Keep the existing
+    // asynchronous BGRA ring reserved for the original 32-bit surfaces.
+    auto it = targets_.find(TargetMapKey(data, false));
+    if (it != targets_.end() && Linear16Readback(it->second.guest)) { Sync(data, size); return; }
     if (!DeliverLate(data, size)) Sync(data, size);
     RecordLate(data);
 }
@@ -3877,6 +3979,10 @@ void D3D12Backend::RecordLate(uint32_t data) {
     auto it = targets_.find(TargetMapKey(data, false));
     if (it == targets_.end() || TargetStale(data)) return;
     Target& t = it->second;
+    // The threaded frontend calls RecordLate directly after a lock, bypassing
+    // SyncLate. Packed surfaces were already converted by Sync and must not
+    // allocate a BGRA ring which DeliverLate cannot write into their smaller buffer.
+    if (Linear16Readback(t.guest)) return;
     PerfScope perf_sync{g_perf.sync};
     g_perf.lates++;
     // what DeliverLate or Sync left in guest memory is no CPU write to upload back

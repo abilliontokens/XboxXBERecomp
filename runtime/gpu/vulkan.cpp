@@ -38,6 +38,9 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/shaders.h"
+#include "gpu/texture_mods.h"
+#include "gpu/surface_readback.h"
+#include "gpu/target_texture_identity.h"
 #include "gpu/spirv.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
@@ -202,8 +205,8 @@ VkFormat HostFormatVk(Host h) {
 }
 uint8_t ShadowDepthKind(uint32_t format) { return format == 0x2C || format == 0x30 ? 2 : 1; }
 uint32_t GuestPitch(uint32_t width) { return (width * 4 + 63) & ~63u; }
-bool ReadBackFits(uint32_t data, uint32_t gw, uint32_t gh, uint32_t size) {
-    uint64_t bytes = uint64_t(GuestPitch(gw)) * gh;
+bool ReadBackFits(uint32_t data, uint32_t gw, uint32_t gh, uint32_t size, uint32_t required = 0) {
+    uint64_t bytes = required ? required : uint64_t(GuestPitch(gw)) * gh;
     if (!size || bytes <= size) return true;
     static std::mutex m; static std::unordered_set<uint32_t> refused; bool first;
     { std::lock_guard lock(m); first = refused.insert(data).second; }
@@ -229,17 +232,19 @@ struct ImageRes {
     bool Valid() const { return image != VK_NULL_HANDLE; }
 };
 struct Target {
-    ImageRes res, fb; bool depth = false;
+    ImageRes res, fb; bool depth = false; TextureDesc guest;
     uint32_t gw = 0, gh = 0, w = 0, h = 0; float dx = 0;
     uint32_t data = 0, bytes = 0; uint64_t epoch = 0, sig = 0;
     bool drawn = false; std::vector<uint8_t> read;
 };
 struct Tex {
     ImageRes res; TextureDesc d; VkFormat fmt = VK_FORMAT_UNDEFINED;
-    uint32_t levels = 1; uint64_t sig = 0, frame = 0, palette = 0; uint8_t flags = 0;
+    uint32_t levels = 1; uint64_t sig = 0, frame = 0, palette = 0; uint8_t flags = 0; bool modded = false;
 };
 bool ChangedTarget(const Target& t) {
     if (t.drawn || t.read.empty()) return false;
+    if (Linear16Readback(t.guest))
+        return t.read.size() == t.bytes && std::memcmp(kernel::HostPtr(t.data), t.read.data(), t.read.size()) != 0;
     uint32_t row = t.gw * 4, pitch = GuestPitch(t.gw);
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
     for (uint32_t y = 0; y < t.gh; y++) if (std::memcmp(p + size_t(y) * pitch, &t.read[size_t(y) * row], row)) return true;
@@ -265,7 +270,7 @@ struct DrawShaders {
 };
 struct GuestExtent { uint32_t w, h; float dx = 0; };
 struct PsoKey {
-    uint64_t vs, ps; uint32_t regs, topo, strip, has_rt, has_ds; uint32_t elements[16];
+    uint64_t vs, ps; uint32_t regs, topo, strip, has_rt, has_ds; uint32_t elements[16]; uint32_t strides[16];
     uint32_t blend, src, dst, op, wmask, zen, zwrite, zfunc, sten, sfunc, smask, swmask, sfail, szfail, spass, cull, ccw, fill;
     int32_t zbias; float zslope; uint32_t rtfmt; uint32_t sref;
 };
@@ -304,7 +309,7 @@ public:
     void RecordLate(uint32_t data) override;
     void Flush() override;
     void SetGamma(const uint8_t* ramp) override;
-    bool WidensFrame() const override { return app::HostAspect() > 0.0f; }
+    bool WidensFrame() const override { return true; } // capability, queried once; settings may change later
 private:
     struct Frame {
         VkCommandBuffer cmd = VK_NULL_HANDLE; VkFence fence = VK_NULL_HANDLE; bool fencePending = false;
@@ -315,7 +320,7 @@ private:
         bool uploadCoherent = true;
         std::vector<VkDeviceMemory> uploadFlushMems;
         uint64_t used = 0; VkDescriptorPool pool = VK_NULL_HANDLE; uint32_t sets = 0; uint64_t gen = 0;
-        VkSemaphore imageAvailable = VK_NULL_HANDLE, renderFinished = VK_NULL_HANDLE;
+        VkSemaphore imageAvailable = VK_NULL_HANDLE;
         std::vector<std::function<void()>> garbage;
     };
     struct Alloc { VkBuffer buffer = VK_NULL_HANDLE; uint64_t off = 0; uint8_t* cpu = nullptr; };
@@ -386,6 +391,7 @@ private:
     VkImageView BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box, DrawTextures& stages);
     VkImageView BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi, DrawTextures& stages);
     bool CreateTexImage(Tex& tx, const TextureDesc& d, const FormatInfo& fi);
+    bool UploadReplacement(Tex& tx, const TextureDesc& d, const mods::Image& image);
     void UploadTexImage(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours);
     ImageRes Feedback(Target& t);
     void FillConstants(const State& s, const DrawShaders& sh, const DrawTextures& stages, GuestExtent size, DrawConstants& c);
@@ -430,6 +436,7 @@ private:
     VkFormat swapFormat_ = VK_FORMAT_B8G8R8A8_UNORM;
     VkExtent2D swapExtent_{};
     std::vector<VkImage> swapImages_;
+    std::vector<VkSemaphore> presentReady_; // one per acquired swapchain image
     std::vector<VkImageView> swapViews_;
     std::vector<VkFramebuffer> swapFbs_;
     VkRenderPass swapPass_ = VK_NULL_HANDLE;
@@ -478,7 +485,7 @@ private:
     Target* drawRt_ = nullptr;
     Target* drawDs_ = nullptr;
     uint32_t guestW_ = 640, guestH_ = 480, bbW_ = 0, bbH_ = 0;
-    float scale_ = 1.0f, widen_ = 1.0f, hostAspect_ = 0.0f;
+    float scale_ = 1.0f, widen_ = 1.0f;
     ImageRes lut_;
     uint8_t ramp_[768] = {};
     bool rampDirty_ = false, gamma_ = false;
@@ -823,7 +830,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
             vkCreateFence(device_, &fi, nullptr, &f.fence);
             vkCreateSemaphore(device_, &si, nullptr, &f.imageAvailable);
-            vkCreateSemaphore(device_, &si, nullptr, &f.renderFinished);
+
             // kSetsPerSegment sets of the one layout (2 uniform + 4 combined + 4
             // sampler descriptors each), so the set count is the only limit
             VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * kSetsPerSegment}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * kSetsPerSegment}, {VK_DESCRIPTOR_TYPE_SAMPLER, 4 * kSetsPerSegment}};
@@ -871,7 +878,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
     lut_ = CreateImage(256, 1, kBgra, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     for (int i = 0; i < 256; i++) ramp_[i] = ramp_[256 + i] = ramp_[512 + i] = uint8_t(i);
     rampDirty_ = true;
-    scale_ = app::RenderScale(guestH_); widen_ = app::AspectWiden(); hostAspect_ = app::HostAspect();
+    scale_ = app::RenderScale(guestH_); widen_ = app::AspectWiden();
     {
         VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(physical_, &props);
         char key[192];
@@ -1002,6 +1009,12 @@ bool VulkanBackend::CreateSwapchain() {
         ri.dependencyCount = 2; ri.pDependencies = deps;
         vkCreateRenderPass(device_, &ri, nullptr, &swapPass_);
     }
+    presentReady_.assign(n, VK_NULL_HANDLE);
+    for (auto& sem : presentReady_) {
+        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkResult result = vkCreateSemaphore(device_, &si, nullptr, &sem);
+        if (result != VK_SUCCESS) { LOGE("vulkan: present semaphore creation failed %d", int(result)); return false; }
+    }
     swapViews_.assign(n, VK_NULL_HANDLE); swapFbs_.assign(n, VK_NULL_HANDLE);
     for (uint32_t i = 0; i < n; i++) {
         swapViews_[i] = MakeView(swapImages_[i], swapFormat_, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1);
@@ -1018,6 +1031,8 @@ void VulkanBackend::DestroySwapchain() {
     if (!device_) return;
     for (auto fb : swapFbs_) if (fb) vkDestroyFramebuffer(device_, fb, nullptr);
     for (auto v : swapViews_) if (v) vkDestroyImageView(device_, v, nullptr);
+    for (auto sem : presentReady_) if (sem) vkDestroySemaphore(device_, sem, nullptr);
+    presentReady_.clear();
     swapFbs_.clear(); swapViews_.clear(); swapImages_.clear();
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = VK_NULL_HANDLE;
@@ -1037,18 +1052,10 @@ void VulkanBackend::ResizeSwapIfNeeded(bool force) {
     g_handles.imageCount = uint32_t(swapImages_.size()); g_handles.minImageCount = std::max<uint32_t>(uint32_t(swapImages_.size()), 2);
 }
 // ---- targets ----
-// Hor+ ultrawide widening: at app::HostAspect() (wider than 16:9, ultrawide on)
-// the frame target is built wider than the guest's buffer by that aspect at the
-// same height, so the guest's projection (overridden to the same aspect in
-// src/game/hooks.cpp) shows more world at the sides at an unchanged vertical
-// field of view. The gained columns sit half on each side (Target::dx); the
-// XDK layer centres both the 3-D fold and the 2-D screen matrix by the same dx
-// (sdk/runtime/xdk/d3d8.cpp FrameCentreShift), and BlitFrame presents the
-// widened target whole. Off (aspect 0) every number here is the console's.
+// Match D3D12: anamorphic 16:9 guest frame, expanded by the extra output
+// aspect only. Keep the original fold/UI scale and centre on the new width.
 uint32_t VulkanBackend::WidenedGuestWidth() const {
-    float aspect = app::HostAspect();
-    if (aspect <= 0.0f) return guestW_;
-    return std::max(guestW_, uint32_t(std::lround(float(guestH_) * aspect)));
+    return std::max(guestW_, uint32_t(std::lround(float(guestW_) * app::AspectWiden())));
 }
 GuestExtent VulkanBackend::BoundExtent(const Surface& s) const {
     GuestExtent e{}; SurfaceSize(s, e.w, e.h);
@@ -1082,16 +1089,18 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth) {
     if (!s.header) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth, 0);
     targetUsed_[slot.data] = frame_;
-    if (slot.sized) return &slot.it->second;
+    TextureDesc guest; bool described = DescribeSurface(s, guest);
+    if (slot.sized && described && slot.it->second.guest.format == guest.format &&
+        slot.it->second.guest.pitch == guest.pitch && slot.it->second.guest.linear == guest.linear) return &slot.it->second;
     if (slot.it != targets_.end()) ReleaseTarget(slot.it);
-    Target t; t.depth = depth; t.gw = slot.gw; t.gh = slot.gh;
+    Target t; t.guest = guest; t.depth = depth; t.gw = slot.gw; t.gh = slot.gh;
     uint32_t gw = IsFrameTarget(t) ? WidenedGuestWidth() : t.gw;
     t.dx = (gw - t.gw) / 2.0f;
     t.w = std::max(1u, uint32_t(std::lround(gw * scale_))); t.h = std::max(1u, uint32_t(std::lround(t.gh * scale_)));
     if (depth) t.res = CreateImage(t.w, t.h, depthFormat_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
     else t.res = CreateImage(t.w, t.h, kBgra, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     if (!t.res.Valid()) return nullptr;
-    t.data = slot.data; t.bytes = depth ? slot.gw * slot.gh * 4 : GuestPitch(slot.gw) * slot.gh;
+    t.data = slot.data; t.bytes = !depth && Linear16Readback(t.guest) ? t.guest.pitch * slot.gh : depth ? slot.gw * slot.gh * 4 : GuestPitch(slot.gw) * slot.gh;
     if (depth) {
         Transition(t.res, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkImageSubresourceRange range{VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT), 0, 1, 0, 1}; VkClearDepthStencilValue v{1.0f, 0};
@@ -1194,10 +1203,11 @@ VkPipeline VulkanBackend::EnsurePipeline(const PsoKey& k, VkShaderModule vs, VkS
         attrs[na].location = na; attrs[na].binding = (e >> 8) & 0xFF; attrs[na].format = VkFormatForDxgi(uint8_t(e & 0xFF)); attrs[na].offset = e >> 16; na++;
         used[attrs[na - 1].binding] = true;
     }
-    // strides live in the draw's buffers, not the D3D12 pipeline key: read them from asm_ while
-    // this draw is assembled (EnsurePipeline is called mid-Draw). Two draws sharing a key but
-    // not strides would share the first pipeline - the noted approximation of this backend.
-    for (uint32_t b = 0; b < asm_.buffer_count && nb < 16; b++) if (used[b]) { binds[nb].binding = b; binds[nb].stride = asm_.buffers[b].stride; binds[nb].inputRate = VK_VERTEX_INPUT_RATE_VERTEX; nb++; }
+    // Static vertex input stride is part of the pipeline's cache identity.
+    for (uint32_t b = 0; b < 16; b++) if (used[b]) {
+        binds[nb].binding = b; binds[nb].stride = k.strides[b];
+        binds[nb].inputRate = VK_VERTEX_INPUT_RATE_VERTEX; nb++;
+    }
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vi.vertexBindingDescriptionCount = nb; vi.pVertexBindingDescriptions = binds; vi.vertexAttributeDescriptionCount = na; vi.pVertexAttributeDescriptions = attrs;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -1270,7 +1280,8 @@ VkPipeline VulkanBackend::EnsureBlitPipeline(VkFormat rtv, bool over, bool depth
         ci.renderPass = depthWrite ? RenderPassFor(VK_FORMAT_UNDEFINED, depthFormat_, false, true)
                                    : swap ? swapPass_ : RenderPassFor(rtv, VK_FORMAT_UNDEFINED, true, false);
         ci.subpass = 0;
-        vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &ci, nullptr, &pipe);
+        VkResult result = vkCreateGraphicsPipelines(device_, pipelineCache_, 1, &ci, nullptr, &pipe);
+        if (result != VK_SUCCESS) LOGE("vulkan: final/copy blit pipeline failed %d (format %u, depth %d, swap %d)", int(result), uint32_t(rtv), int(depthWrite), int(swap));
     }
     if (pipe) g_vkPerf.psos++;
     blitPipelines_[key] = pipe; return pipe;
@@ -1320,18 +1331,54 @@ void ReadStagePalette(const State& s, int stage, const TextureDesc& d, StagePale
     std::memcpy(palette.colours, kernel::HostPtr(palette.va), bytes);
     palette.hash = Hash(palette.colours, sizeof(palette.colours));
 }
+bool VulkanBackend::UploadReplacement(Tex& tx, const TextureDesc& d, const mods::Image& image) {
+    ImageRes resource = CreateImage(image.width, image.height, kBgra,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT, 1, VK_IMAGE_TYPE_2D, uint32_t(image.levels.size()));
+    if (!resource.Valid()) return false;
+    Transition(resource, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (uint32_t l=0; l<image.levels.size(); ++l) {
+        const auto& pixels = image.levels[l];
+        Alloc a = UploadAlloc(pixels.size(), 16);
+        if (!a.cpu) { DeferDestroyImage(resource); return false; }
+        std::memcpy(a.cpu, pixels.data(), pixels.size());
+        VkBufferImageCopy copy{}; copy.bufferOffset = a.off;
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+        copy.imageExtent = {std::max(1u,image.width>>l), std::max(1u,image.height>>l), 1};
+        vkCmdCopyBufferToImage(Cmd(), a.buffer, resource.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    }
+    Transition(resource, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (tx.res.Valid()) DeferDestroyImage(tx.res);
+    tx.res = resource; tx.d = d; tx.fmt = kBgra;
+    tx.levels = uint32_t(image.levels.size()); tx.modded = true;
+    g_vkPerf.newtex++; return true;
+}
 VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi, DrawTextures& stages) {
     TexInfo& info = stages.info[stage];
     StagePalette palette; ReadStagePalette(s, stage, d, palette);
     const uint64_t key = uint64_t(palette.va) << 32 | d.data;
     Tex& tx = textures_[key];
     uint32_t total = TotalSize(d); bool same = SameTexture(tx, d);
-    if (!same && !CreateTexImage(tx, d, fi)) { textures_.erase(key); return VK_NULL_HANDLE; }
     if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash) {
-        tx.frame = presents_ + 1; tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
-        if (sig != tx.sig || !same) { tx.sig = sig; UploadTexImage(tx, d, fi, p, palette.va ? palette.colours : nullptr); }
+        if (sig != tx.sig || !same) {
+            std::shared_ptr<mods::Image> replacement;
+            if (mods::Enabled() && !d.cube && d.depth == 1 && !fi.depth) {
+                std::vector<uint8_t> base; uint32_t pitch = 0;
+                DecodeLevel(d, 0, 0, p, palette.va ? palette.colours : nullptr, base, pitch);
+                replacement = mods::Find(d, fi, base);
+            }
+            bool replaced = replacement && UploadReplacement(tx, d, *replacement);
+            if (!replaced) {
+                if (!same || tx.modded) {
+                    if (!CreateTexImage(tx, d, fi)) { textures_.erase(key); return VK_NULL_HANDLE; }
+                }
+                UploadTexImage(tx, d, fi, p, palette.va ? palette.colours : nullptr);
+            }
+            tx.sig = sig;
+        }
+        tx.frame = presents_ + 1; tx.palette = palette.hash;
     }
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
     return tx.res.SampleView();
@@ -1375,6 +1422,8 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& 
     const FormatInfo& fi = Format(d.format);
     info.kind = TextureKindOf(d); info.rect = d.linear;
     auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height));
+    if (tit != targets_.end() && !tit->second.depth && !ColorTargetTextureCompatible(d, tit->second.guest))
+        return BindGuestTexture(s, stage, d, fi, stages);
     if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed) return BindTargetTexture(s, stage, d, tit->second, true, stages);
     return BindGuestTexture(s, stage, d, fi, stages);
 }
@@ -1602,6 +1651,7 @@ uint64_t VertexKeyOf(const State& s, const Assembled& a, const DrawShaders& sh) 
 void BuildPsoKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, Target* rt, Target* ds, PsoKey& k) {
     std::memset(&k, 0, sizeof(k)); k.vs = vh; k.ps = ph; k.regs = a.regs;
     for (int r = 0; r < 16; r++) if ((a.regs >> r) & 1) { const VertexElement& e = a.elements[size_t(r)]; k.elements[r] = e.format | uint32_t(e.buffer) << 8 | uint32_t(e.offset) << 16; }
+    for (uint32_t b=0; b<a.buffer_count && b<16; ++b) k.strides[b] = a.buffers[b].stride;
     k.topo = uint32_t(a.topology); k.strip = a.strip; k.has_rt = rt != nullptr; k.has_ds = ds != nullptr; k.rtfmt = rt ? uint32_t(kBgra) : 0;
     k.sref = SimpleState(s, kMStencilRef) & 0xFF;
     k.blend = SimpleState(s, kMBlendEnable) != 0;
@@ -1891,7 +1941,7 @@ ImageRes VulkanBackend::CreatePixelImage(const std::vector<uint8_t>& px, uint32_
 void VulkanBackend::UploadTarget(Target& t, const Surface& s) {
     TextureDesc d; if (!Describe(s.header, d) || Format(d.format).depth) return;
     std::vector<uint8_t> px; uint32_t pitch;
-    bool over = !t.drawn && d.width == t.gw && d.height == t.gh && t.read.size() == size_t(t.gw) * t.gh * 4;
+    bool over = !Linear16Readback(t.guest) && !t.drawn && d.width == t.gw && d.height == t.gh && t.read.size() == size_t(t.gw) * t.gh * 4;
     if (over) {
         pitch = t.gw * 4; px.assign(t.read.size(), 0);
         uint32_t guestPitch = GuestPitch(t.gw); const uint8_t* guest = static_cast<const uint8_t*>(kernel::HostPtr(t.data));
@@ -1928,7 +1978,9 @@ void VulkanBackend::PrepareBlitSource(ImageRes& src, bool gamma) {
     // is made here, where submitting a full segment is still possible.
     EnsureSetRoom();
     Transition(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    if (gamma) Transition(lut_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    // The shader statically references this bound image even with gamma disabled.
+    // Its descriptor layout must be valid on the first blit, before ramp upload.
+    Transition(lut_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 void VulkanBackend::BlitToImage(VkFormat rtvFormat, uint32_t w, uint32_t h, ImageRes& src, const float uv[4], bool gamma, bool alpha, uint32_t taps, float mul, bool over, const std::array<float, 4>* viewportRect, bool swap) {
     // Caller has begun the destination render pass and called PrepareBlitSource.
@@ -2119,13 +2171,7 @@ void VulkanBackend::UploadGammaRamp() {
 // An explicit aspect_ratio still wins, so 4:3 remains available for anyone who
 // wants the pillarboxed console shape.
 //
-// auto presents the aspect the guest is ACTUALLY projecting, which is not the
-// same as the window's shape whenever host widening is off. The title projects
-// 16:9 on any output 3:2 or wider (the widescreen bit the host answers), and
-// only the Hor+ path makes it project wider than that. Presenting a 16:9-
-// projected frame at a 21:9 window would stretch it 1.34x - the artifact the
-// Hor+ gate exists to avoid - so with widening off a wider display gets 16:9
-// pillarboxed, and once widening is on it gets the widened aspect and fills.
+// Unwidened guest aspect. BlitFrame applies the extra host aspect separately.
 float PresentSrcAspect() {
     const std::string& ar = app::Get().aspect_ratio;
     if (ar == "4:3") return 4.0f / 3.0f;
@@ -2133,17 +2179,11 @@ float PresentSrcAspect() {
     if (ar == "16:10") return 16.0f / 10.0f;
     if (ar == "21:9") return 21.0f / 9.0f;
     if (ar == "32:9") return 32.0f / 9.0f;
-    float host = app::HostAspect();
-    if (host > 0.0f) return host;                                  // widened: the frame really is this shape
     return app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;         // what the title is projecting
 }
 void VulkanBackend::BlitFrame(Target& t, uint32_t w, uint32_t h) {
-    // Fit the picture inside the window at its own aspect, centred: black
-    // bars wherever the window is a different shape, never a crop and never
-    // a stretch to the window's aspect. A widened frame target (dx != 0) is
-    // presented whole at its own widened aspect; anything else at the chosen
-    // aspect the title authored (PresentSrcAspect).
-    float srcAspect = t.dx != 0 ? (float(t.gw) + t.dx * 2) / float(t.gh) : PresentSrcAspect(); float fw = float(w), fh = float(h);
+    // Same anamorphic picture and extra width as D3D12; preserve vertical FOV.
+    float srcAspect = app::Widescreen() ? (16.0f / 9.0f) * app::AspectWiden() : PresentSrcAspect(); float fw = float(w), fh = float(h);
     float vh = std::min(fh, fw / srcAspect), vw = vh * srcAspect;
     float v0 = 0, dv = 1;
     if (app::kGame.picture_height && guestH_) { v0 = float(app::kGame.picture_top) / float(guestH_); dv = float(app::kGame.picture_height) / float(guestH_); }
@@ -2281,17 +2321,20 @@ void VulkanBackend::Present(const Surface& front) {
     else LOG_FIRST(8, "vulkan: present with no guest front target, clearing swap image %u only", imageIndex);
     RenderUi(Cmd());
     vkCmdEndRenderPass(Cmd());
-    Submit(false, waitSem, haveSwap ? Cur().renderFinished : VK_NULL_HANDLE);
+    // Reacquiring this image and waiting on waitSem retires its previous
+    // present wait. A frame submission fence alone does not provide that guarantee.
+    VkSemaphore presentReady = haveSwap ? presentReady_[imageIndex] : VK_NULL_HANDLE;
+    Submit(false, waitSem, presentReady);
     if (haveSwap) {
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-        pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &Cur().renderFinished; pi.swapchainCount = 1; pi.pSwapchains = &swapchain_; pi.pImageIndices = &imageIndex;
+        pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &presentReady; pi.swapchainCount = 1; pi.pSwapchains = &swapchain_; pi.pImageIndices = &imageIndex;
         VkResult r = vkQueuePresentKHR(queue_, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) swapStale_ = true;
         else if (r != VK_SUCCESS) LOGW("vulkan: vkQueuePresentKHR failed %d (image %u)", int(r), imageIndex);
     }
     if (swapStale_) { swapStale_ = false; ResizeSwapIfNeeded(true); }
     if (diag::Perf() && t && presents_ % 60 == 0) {
-        float aspect = t->dx != 0 ? (float(t->gw) + t->dx * 2) / float(t->gh) : PresentSrcAspect(); float vh = std::min(float(bbH_), float(bbW_) / aspect), vw = vh * aspect;
+        float aspect = app::Widescreen() ? (16.0f / 9.0f) * app::AspectWiden() : PresentSrcAspect(); float vh = std::min(float(bbH_), float(bbW_) / aspect), vw = vh * aspect;
         float v0 = app::kGame.picture_height && guestH_ ? float(app::kGame.picture_top) / float(guestH_) : 0.0f;
         float dv = app::kGame.picture_height && guestH_ ? float(app::kGame.picture_height) / float(guestH_) : 1.0f;
         float sx = 0, sy = v0 * float(t->h), sw = float(t->w), sh = dv * float(t->h);
@@ -2325,11 +2368,11 @@ void VulkanBackend::CountFps() {
     if (el >= 0.5) { fps_ = fpsN_ / el; fpsN_ = 0; fpsT_ = now; }
 }
 void VulkanBackend::ApplySettings() {
-    float want = app::RenderScale(guestH_); float wide = app::AspectWiden(); float aspect = app::HostAspect();
-    if (std::fabs(want - scale_) > 1e-4f || std::fabs(wide - widen_) > 1e-4f || std::fabs(aspect - hostAspect_) > 1e-4f) {
+    float want = app::RenderScale(guestH_); float wide = app::AspectWiden();
+    if (std::fabs(want - scale_) > 1e-4f || std::fabs(wide - widen_) > 1e-4f) {
         Flush();
         for (auto& [key, tg] : targets_) { DeferDestroyImage(tg.res); DeferDestroyImage(tg.fb); }
-        targets_.clear(); scale_ = want; widen_ = wide; hostAspect_ = aspect; boundRt_ = boundDs_ = nullptr;
+        targets_.clear(); scale_ = want; widen_ = wide; boundRt_ = boundDs_ = nullptr;
     }
 }
 void VulkanBackend::CapSaveColorAs(Target& t, const std::filesystem::path& file) {
@@ -2355,17 +2398,29 @@ void VulkanBackend::Sync(uint32_t data, uint32_t size) {
     if (LowPhysical(data)) { LOG_FIRST(8, "vulkan: read-back to low physical %08X refused", data); return; }
     auto it = targets_.find(TargetMapKey(data, false));
     if (it == targets_.end() || !it->second.drawn || TargetStale(data)) return;
-    if (!ReadBackFits(data, it->second.gw, it->second.gh, size)) return;
+    if (!ReadBackFits(data, it->second.gw, it->second.gh, size, Linear16Readback(it->second.guest) ? it->second.bytes : 0)) return;
     Target& t = it->second;
     ImageRes src = PrepareCopySource(t, nullptr); if (!src.Valid()) return;
     std::vector<uint8_t> px; bool ok = ReadBackImage(src, t.gw, t.gh, px);
     if (src.image != t.res.image) DestroyImage(src);
     if (!ok) return;
     uint32_t pitch = GuestPitch(t.gw); uint8_t* guest = static_cast<uint8_t*>(kernel::HostPtr(data));
-    for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y) * pitch, &px[size_t(y) * t.gw * 4], t.gw * 4);
-    t.read = std::move(px); t.drawn = false; t.sig = MemSig(t.data, t.bytes);
+    if (Linear16Readback(t.guest)) {
+        std::vector<uint8_t> encoded;
+        if (!EncodeLinear16Readback(t.guest, px.data(), px.size(), t.gw*4, encoded) || encoded.size() != t.bytes) return;
+        std::memcpy(guest, encoded.data(), encoded.size()); t.read = std::move(encoded);
+    } else {
+        for (uint32_t y = 0; y < t.gh; y++) std::memcpy(guest + size_t(y)*pitch, &px[size_t(y)*t.gw*4], t.gw*4);
+        t.read = std::move(px);
+    }
+    t.drawn = false; t.sig = MemSig(t.data, t.bytes);
 }
-void VulkanBackend::SyncLate(uint32_t data, uint32_t size) { if (!DeliverLate(data, size)) Sync(data, size); RecordLate(data); }
+void VulkanBackend::SyncLate(uint32_t data, uint32_t size) {
+    auto it = targets_.find(TargetMapKey(data, false));
+    if (it != targets_.end() && Linear16Readback(it->second.guest)) { Sync(data, size); return; }
+    if (!DeliverLate(data, size)) Sync(data, size);
+    RecordLate(data);
+}
 bool VulkanBackend::DeliverLate(uint32_t data, uint32_t size) {
     std::lock_guard lock(lateLock_);
     if (LowPhysical(data)) return false;
@@ -2406,7 +2461,10 @@ bool VulkanBackend::DeliverLate(uint32_t data, uint32_t size) {
 void VulkanBackend::RecordLate(uint32_t data) {
     auto it = targets_.find(TargetMapKey(data, false));
     if (it == targets_.end() || TargetStale(data)) return;
-    Target& t = it->second; t.sig = MemSig(t.data, t.bytes); t.read.clear();
+    Target& t = it->second;
+    // Threaded frontends call RecordLate directly: keep packed portraits on Sync.
+    if (Linear16Readback(t.guest)) return;
+    t.sig = MemSig(t.data, t.bytes); t.read.clear();
     std::lock_guard lock(lateLock_);
     Late& l = late_[data];
     if (l.gw != t.gw || l.gh != t.gh) {
@@ -2481,7 +2539,7 @@ void VulkanBackend::Destroy() {
     for (auto& f : frames_) {
         vkDestroyDescriptorPool(device_, f.pool, nullptr); vkUnmapMemory(device_, f.uploadMem);
         vkDestroyBuffer(device_, f.upload, nullptr); vkFreeMemory(device_, f.uploadMem, nullptr);
-        vkDestroySemaphore(device_, f.imageAvailable, nullptr); vkDestroySemaphore(device_, f.renderFinished, nullptr); vkDestroyFence(device_, f.fence, nullptr);
+        vkDestroySemaphore(device_, f.imageAvailable, nullptr); vkDestroyFence(device_, f.fence, nullptr);
     }
     vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr); vkDestroyDescriptorSetLayout(device_, setLayout_, nullptr);
     vkDestroyCommandPool(device_, pool_, nullptr); vkDestroyDevice(device_, nullptr); device_ = VK_NULL_HANDLE;

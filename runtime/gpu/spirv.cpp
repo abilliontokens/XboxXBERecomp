@@ -4,7 +4,7 @@
 //    compiler family the Windows build's HLSL comes from, invoked through IDxcCompiler3 with
 //    -spirv. CMake defines XBE_HAVE_DXC and adds /opt/dxc/include when DXC is installed.
 // 2. glslang's HLSL front end (libglslang, linked): TShader with the HLSL input mode and the
-//    HLSL functionality target, shifted so its bindings land where DXC's do.
+//    standard Vulkan target, shifted so its bindings land where DXC's do.
 //
 // Both are asked for the one descriptor layout vulkan.cpp binds: cbuffers b0/b1 at bindings
 // 0/1, textures t0..t3 at 2..5, samplers s0..s3 at 6..9, descriptor set 0. DXC gets it from
@@ -49,7 +49,10 @@ std::filesystem::path g_dir;
 std::string g_compiler = "none";
 
 uint64_t CacheKey(const std::string& hlsl, const char* entry, bool fragment) {
-    uint64_t key = Hash(entry, std::strlen(entry), fragment ? 0x7073ull : 0x7673ull);
+    // Compiler policy changes must not reuse modules emitted with old bindings.
+    constexpr char policy[] = "urbz-spirv-v2-mapio-standard-vulkan";
+    uint64_t key = Hash(policy, sizeof(policy) - 1, fragment ? 0x7073ull : 0x7673ull);
+    key = Hash(entry, std::strlen(entry), key);
     return Hash(hlsl.data(), hlsl.size(), key);
 }
 
@@ -201,7 +204,6 @@ bool CompileGlslang(const std::string& hlsl, const char* entry, bool fragment, s
     shader.setEnvInput(glslang::EShSourceHlsl, stage, glslang::EShClientVulkan, 120);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_2);
     shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_5);
-    shader.setEnvTargetHlslFunctionality1();
     shader.setHlslIoMapping(true);
     // HLSL register numbers become bindings, shifted into the layout of the header comment
     shader.setShiftBinding(glslang::EResUbo, 0);
@@ -218,6 +220,11 @@ bool CompileGlslang(const std::string& hlsl, const char* entry, bool fragment, s
     program.addShader(&shader);
     if (!program.link(EShMsgDefault)) {
         if (error) *error = std::string("glslang: ") + program.getInfoLog();
+        return false;
+    }
+    // glslang applies the register binding shifts during IO mapping, after linking.
+    if (!program.mapIO()) {
+        if (error) *error = std::string("glslang: IO mapping failed: ") + program.getInfoLog();
         return false;
     }
     glslang::SpvOptions options;
