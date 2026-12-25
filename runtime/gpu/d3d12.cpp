@@ -35,6 +35,7 @@
 #include "gpu/ext.h"
 #include "gpu/shaders.h"
 #include "gpu/texture.h"
+#include "gpu/texture_mods.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
 
@@ -449,6 +450,7 @@ struct Tex {
     uint64_t frame = 0;
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
     uint8_t flags = 0;  // Extension::Decoded's
+    bool modded = false;
 };
 
 struct PsoKey {
@@ -1818,7 +1820,7 @@ bool D3D12Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo
     if (FAILED(hr)) {
         LOG_FIRST(8, "d3d12: %ux%u texture %08X format %X not made, hr %08lX, the stages it is on read nothing", w, h,
                   d.data, d.format, (unsigned long)hr);
-        textures_.erase(key);
+        tx.res.Reset();
         return false;
     }
     return true;
@@ -1922,11 +1924,8 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
     Tex& tx = textures_[key];
     uint32_t total = TotalSize(d);
     bool same = SameTexture(tx, d);
-    if (!same && !CreateTexture(tx, d, fi, key)) return nullptr;
     // cheap change check once per frame: lock epochs plus a sample of the bytes
     if (tx.frame != presents_ + 1 || !same || tx.palette != palette.hash) {
-        tx.frame = presents_ + 1;
-        tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
         auto perf_t = PerfClock::now();
         uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
@@ -1935,9 +1934,47 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
             PerfScope perf_up{g_perf.texup};
             g_perf.texups++;
             g_perf.texup_bytes += total;
+            std::shared_ptr<mods::Image> replacement;
+            std::vector<uint8_t> originalBase;
+            uint32_t originalPitch = 0;
+            if (mods::Enabled() && !d.cube && d.depth == 1 && !fi.depth) {
+                DecodeLevel(d, 0, 0, p, palette.va ? palette.colours : nullptr, originalBase, originalPitch);
+                replacement = mods::Find(d, fi, originalBase);
+            }
+            if (replacement) {
+                TextureDesc host = d;
+                host.width = replacement->width;
+                host.height = replacement->height;
+                host.levels = uint32_t(replacement->levels.size());
+                host.format = 0x12; // straight BGRA8, host-only descriptor
+                host.pitch = host.width * 4;
+                host.linear = true;
+                if (CreateTexture(tx, host, Format(host.format), key)) {
+                    tx.d = d; // cache identity remains the guest descriptor
+                    tx.modded = true;
+                    // Keep extension/material classification based on the original.
+                    if (ext_) ext_->Decoded(d, fi, 0, 0, originalBase, originalPitch, tx.flags);
+                    for (uint32_t l=0; l<host.levels; ++l)
+                        UploadTextureLevel(tx, 0, l, replacement->levels[l], std::max(1u,host.width>>l)*4);
+                    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    Transition(tx.res.Get(), state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                } else {
+                    LOGW("texture-mods: GPU allocation failed; falling back to original");
+                    replacement.reset();
+                    same = false;
+                }
+            }
+            if (!replacement) {
+                if (!same || tx.modded) {
+                    if (!CreateTexture(tx, d, fi, key)) return nullptr;
+                    same = false;
+                }
+                UploadTexture(tx, d, fi, p, palette.va ? palette.colours : nullptr, same);
+            }
             tx.sig = sig;
-            UploadTexture(tx, d, fi, p, palette.va ? palette.colours : nullptr, same);
         }
+        tx.frame = presents_ + 1;
+        tx.palette = palette.hash;
     }
     FillTextureView(tx, d, stages.sv[stage]);
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
